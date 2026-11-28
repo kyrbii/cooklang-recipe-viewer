@@ -250,6 +250,41 @@ def with_image(cooklang: str, image_url: str | None) -> str:
 # ---- Gemini ----
 
 
+# Gemini API error codes (ai.google.dev/gemini-api/docs/troubleshooting) → user-facing message.
+# The status is what our own API answers with, so the app can tell "try later" from "won't ever work".
+GEMINI_ERRORS = {
+    "INVALID_ARGUMENT": (502, "Die Anfrage an Gemini war ungültig. Vielleicht ist der Inhalt zu groß oder das Bild nicht lesbar."),
+    "FAILED_PRECONDITION": (502, "Gemini ist in dieser Region oder mit diesem Zugang nicht verfügbar (Abrechnung nicht aktiviert)."),
+    "PERMISSION_DENIED": (502, "Der Gemini-Zugang des Servers wurde abgelehnt (API-Schlüssel ungültig oder ohne Berechtigung)."),
+    "NOT_FOUND": (502, "Das eingestellte Gemini-Modell wurde nicht gefunden. Bitte den Server-Administrator informieren."),
+    "RESOURCE_EXHAUSTED": (429, "Das Gemini-Kontingent ist erschöpft (zu viele Anfragen). Bitte in ein paar Minuten erneut versuchen."),
+    "INTERNAL": (502, "Bei Gemini ist ein interner Fehler aufgetreten. Bitte erneut versuchen."),
+    "UNAVAILABLE": (503, "Gemini ist gerade überlastet. Bitte in ein paar Minuten erneut versuchen."),
+    "DEADLINE_EXCEEDED": (504, "Gemini hat zu lange für die Antwort gebraucht. Bitte erneut versuchen, evtl. mit kürzerem Inhalt."),
+}
+GEMINI_CODE_FALLBACK = {
+    400: "INVALID_ARGUMENT", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 429: "RESOURCE_EXHAUSTED",
+    500: "INTERNAL", 503: "UNAVAILABLE", 504: "DEADLINE_EXCEEDED",
+}
+GEMINI_BLOCK_REASONS = {
+    "SAFETY": "Gemini hat die Anfrage aus Sicherheitsgründen blockiert.",
+    "PROHIBITED_CONTENT": "Gemini hat die Anfrage wegen nicht erlaubter Inhalte blockiert.",
+    "BLOCKLIST": "Gemini hat die Anfrage wegen nicht erlaubter Begriffe blockiert.",
+    "IMAGE_SAFETY": "Gemini hat das Bild aus Sicherheitsgründen blockiert.",
+}
+
+
+def gemini_error(code: int, body: str) -> tuple[int, str]:
+    """Status and German message for a failed Gemini call; the body is {"error": {"status": "UNAVAILABLE", ...}}."""
+    name = ""
+    try:
+        name = str(json.loads(body).get("error", {}).get("status") or "")
+    except (ValueError, AttributeError):
+        pass
+    entry = GEMINI_ERRORS.get(name) or GEMINI_ERRORS.get(GEMINI_CODE_FALLBACK.get(code, ""))
+    return entry or (502, f"Gemini-Fehler (HTTP {code}).")
+
+
 def gemini(parts: list[dict], config: GeminiConfig) -> str:
     if not config.api_key:
         raise ImportFailed(500, "GEMINI_API_KEY ist auf dem Server nicht gesetzt.")
@@ -267,18 +302,34 @@ def gemini(parts: list[dict], config: GeminiConfig) -> str:
         with urllib.request.urlopen(request, timeout=GEMINI_TIMEOUT) as res:
             data = json.loads(res.read())
     except urllib.error.HTTPError as err:
-        log.error("Gemini-Fehler: %s %s", err.code, err.read()[:2000].decode("utf-8", errors="replace"))
-        hint = " Das Kontingent ist erschöpft, bitte später erneut versuchen." if err.code == 429 else ""
-        raise ImportFailed(502, f"Gemini-Fehler (HTTP {err.code}).{hint}") from err
+        body = err.read()[:2000].decode("utf-8", errors="replace")
+        log.error("Gemini-Fehler: %s %s", err.code, body)
+        raise ImportFailed(*gemini_error(err.code, body)) from err
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
         log.error("Gemini nicht erreichbar: %s", err)
         raise ImportFailed(502, "Gemini ist nicht erreichbar.") from err
 
+    block = (data.get("promptFeedback") or {}).get("blockReason")
+    if block:
+        raise ImportFailed(422, GEMINI_BLOCK_REASONS.get(block, "Gemini hat die Anfrage blockiert."))
+    block = (data.get("promptFeedback") or {}).get("blockReason")
+    if block:
+        raise ImportFailed(422, GEMINI_BLOCK_REASONS.get(block, "Gemini hat die Anfrage blockiert."))
     candidates = data.get("candidates") or [{}]
+    finish = candidates[0].get("finishReason")
+    finish = candidates[0].get("finishReason")
     text = "".join(p.get("text", "") for p in (candidates[0].get("content") or {}).get("parts", []))
     cooklang = re.sub(r"^\s*```[a-zA-Z]*\s*", "", text)
     cooklang = re.sub(r"\s*```\s*$", "", cooklang).strip()
 
+    if not cooklang and finish in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"):
+        raise ImportFailed(422, "Gemini hat die Antwort aus Sicherheitsgründen blockiert.")
+    if not cooklang and finish == "MAX_TOKENS":
+        raise ImportFailed(422, "Das Rezept ist zu lang für Gemini. Bitte einen kürzeren Inhalt versuchen.")
+    if not cooklang and finish in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"):
+        raise ImportFailed(422, "Gemini hat die Antwort aus Sicherheitsgründen blockiert.")
+    if not cooklang and finish == "MAX_TOKENS":
+        raise ImportFailed(422, "Das Rezept ist zu lang für Gemini. Bitte einen kürzeren Inhalt versuchen.")
     if not cooklang or cooklang == "KEIN_REZEPT":
         raise ImportFailed(422, "In diesem Inhalt wurde kein Rezept gefunden.")
     return to_front_matter(cooklang)

@@ -264,8 +264,44 @@ def test_gemini_quota_error(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     with pytest.raises(ImportFailed) as exc:
         ai_import.gemini([{"text": "hi"}], CONFIG)
-    assert exc.value.status == 502
+    assert exc.value.status == 429
     assert "Kontingent" in exc.value.message
+
+
+def test_gemini_overloaded_error(monkeypatch):
+    body = b'{"error": {"code": 503, "status": "UNAVAILABLE", "message": "The model is overloaded."}}'
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 503, "Unavailable", Message(), io.BytesIO(body))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(ImportFailed) as exc:
+        ai_import.gemini([{"text": "hi"}], CONFIG)
+    assert exc.value.status == 503
+    assert "überlastet" in exc.value.message
+
+
+def test_gemini_error_without_json_body_uses_http_code():
+    assert ai_import.gemini_error(504, "<html>")[0] == 504
+    assert ai_import.gemini_error(418, "")[1] == "Gemini-Fehler (HTTP 418)."
+
+
+def test_gemini_blocked_prompt(monkeypatch):
+    class Res:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def read(self):
+            return b'{"promptFeedback": {"blockReason": "SAFETY"}}'
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout: Res())
+    with pytest.raises(ImportFailed) as exc:
+        ai_import.gemini([{"text": "hi"}], CONFIG)
+    assert exc.value.status == 422
+    assert "blockiert" in exc.value.message
 
 
 def test_missing_api_key():
